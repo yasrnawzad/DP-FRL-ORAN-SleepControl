@@ -3,7 +3,7 @@
 Simulation code for the paper:
 
 **Energy-Efficient Base-Station Sleep Control in 5G O-RAN Networks Using Differentially Private Federated Reinforcement Learning**
-Yasser Nozad MohammedTawfiq and Hiwa Taha Sediq, Erbil Polytechnic University.
+Yasser Nozad MohammedTawfiq, Hiwa Taha Sediq, Erbil Polytechnic University and Hanah H. Hasan (Paytaxt Technical Institute), Erbil, Kurdistan Region, Iraq.
 
 The whole study is in one file, `dpfrl_full.py`. It contains the multi-cell O-RAN simulator (three-state gNB sleep control, interference, user re-association and xApp guardrails), the DQN agents, federated averaging over O1, record-level DP-SGD with Rényi accounting, randomized response for the Xn congestion flags, all baselines, the membership-inference audit, the statistical tests and the figures.
 
