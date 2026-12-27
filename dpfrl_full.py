@@ -7,10 +7,16 @@ Run:
   python dpfrl_full.py --methods dpfrl --eps-sweep 0.5 1 2 5 50 --seeds 5
   python dpfrl_full.py --methods dpfrl frl --rings 1 2 3 --seeds 5
   python dpfrl_full.py --methods dpfrl --dp-level client --seeds 5   (old client-level DP)
+  python dpfrl_full.py --methods fed_td3 --seeds 20   (Fed-TD3 baseline, adapted from
+                                                       Liang et al. 2026)
+  python dpfrl_full.py --methods fed_td3 --seeds 10 --episodes 300     (longer training)
 DP-FRL default: record-level DP-SGD inside each cell (privacy unit = one
-15-min transition); FedAvg over O1 is post-processing of the DP models.
+stored 15-min transition); FedAvg over O1 is post-processing of the DP models.
+Privacy scope: the O1 guarantee covers ONE stored transition, not a load sample.
+Training days are replayed when episodes > train_days, so one load sample can
+enter several transitions and several Xn reports (see privacy_report).
 v3 changes: Xn flags come from each cell's own load sample (one sample -> at
-most one RR report); Central DQN uses per-cell rewards, double-DQN, Huber
+most one RR report per pass over its day); Central DQN uses per-cell rewards, double-DQN, Huber
 loss, grad clipping and soft targets; membership-inference attack (plain and
 calibrated) on the models uploaded in the last round -> mia_auc columns.
 Requires: numpy, scipy, matplotlib
@@ -37,8 +43,8 @@ class Config:
     fc_ghz: float = 3.5
     bandwidth: float = 100e6        # Hz
     ptx_dbm: float = 46.0           # 40 W
-    bs_gain_db: float = 15.0        # BS antenna gain (assumption, not in paper)
-    noise_figure_db: float = 7.0    # UE noise figure (assumption, not in paper)
+    bs_gain_db: float = 15.0        # BS antenna gain
+    noise_figure_db: float = 7.0    # UE noise figure
     shadow_db: float = 8.0
     h_bs: float = 25.0
     h_ut: float = 1.5
@@ -57,8 +63,7 @@ class Config:
     rho_light: float = 0.25
     # QoS
     d_max_ms: float = 10.0
-    pkt_bytes: float = 50e3         # NOTE: paper states 1.5 MB, which cannot meet
-                                    # 10 ms at ~300 Mb/s; 50 kB used here.
+    pkt_bytes: float = 50e3         # 50 kB packets
     proc_delay_ms: float = 1.0
     delay_cap_ms: float = 100.0
     fast_fading: bool = False       # Rayleigh averages out over a 15-min epoch
@@ -78,7 +83,8 @@ class Config:
     nbr_mode: str = "rr"            # "rr" (privatized), "exact", "none"
     nbr_flag_thresh: float = 0.70
     # flag source: "demand" = the cell's own measured load record rho_i(t), so
-    # every 15-min record enters at most ONE Xn report (parallel composition);
+    # every 15-min record enters at most ONE Xn report per pass over its day
+    # (a day replayed r times gives r reports, i.e. r * eps_xn_step in total);
     # "util" = post-sleep PRB utilisation (old behaviour; depends on neighbours).
     nbr_flag_src: str = "demand"
     nbr_period_steps: int = 16      # every 4 h
@@ -104,7 +110,8 @@ class Config:
     noise_multiplier: Optional[float] = None  # if None, calibrated from target eps
     fed_layers: str = "all"         # "all" or "last"
     # DP level: "record" = DP-SGD inside every cell's local agent; the privacy
-    # unit is one stored transition (one 15-min measurement record). FedAvg of
+    # unit is one stored transition. Adjacency: one transition is replaced by an
+    # empty record with zero gradient, so the sensitivity is dp_clip. FedAvg of
     # the DP-trained models over O1 is then post-processing (no extra noise).
     # "client" = old client-level Gaussian noise on the FedAvg update (kept for
     # comparison; with N=19 cells it destroys the model at small eps).
@@ -126,6 +133,21 @@ class Config:
                                     # (value decomposition with per-cell credit);
                                     # "global": every head on the cluster mean
     central_updates: int = 1        # gradient steps per env step
+    # Fed-TD3 baseline (adapted from Liang et al. 2026, IEEE TGCN, arXiv:2604.00201)
+    td3_modes: int = 3              # 3 = three-state extension; 2 = active / deep sleep
+                                    # with the 0.5 threshold of the original
+    td3_hidden: tuple = (64, 64)    # matched to the DQN agents (original: 512-256-128)
+    td3_lr_actor: float = 1e-3      # original 1e-4; 1e-3 did better on validation days
+                                    # (preliminary check, seeds 100-101, not test days)
+    td3_lr_critic: float = 1e-3     # original value
+    td3_batch: int = 128            # original value
+    td3_tau: float = 0.01           # original value
+    # not reported in the original -> defaults of Fujimoto et al. 2018, rescaled
+    # from the action range [-1, 1] to [0, 1]
+    td3_expl_sigma: float = 0.05
+    td3_target_sigma: float = 0.10
+    td3_noise_clip: float = 0.25
+    td3_policy_delay: int = 2
     # traffic
     n_commercial: int = 7
     train_days: int = 45
@@ -491,6 +513,15 @@ class BatchedMLP:
                 g = np.einsum("abj,aij->abi", g, W) * (hs[l] > 0)
         return grads
 
+    def input_grad(self, gout):
+        """Gradient w.r.t. the network input (needed by the TD3 actor update)."""
+        g = gout
+        for l in reversed(range(len(self.params) // 2)):
+            g = np.einsum("abj,aij->abi", g, self.params[2 * l])
+            if l > 0:
+                g = g * (self._hs[l] > 0)
+        return g
+
     def backward_dp(self, gout, clip):
         """Per-sample clipped gradient sum (DP-SGD). Uses the identity
         ||h g^T||_F = ||h|| ||g|| so per-sample grads are never materialised.
@@ -793,6 +824,106 @@ class CentralDQN:
         return float((err ** 2).mean())
 
 
+class FedTD3:
+    """Federated TD3 baseline, adapted from Liang et al. (IEEE TGCN 2026).
+
+    Kept from the original: sigmoid actor thresholded into on/off decisions,
+    twin critics, target-policy smoothing, delayed actor updates, soft targets,
+    critic learning rate, batch size, and FedAvg over the actor AND both critics with
+    the targets reset to the new global model.
+    Adapted to this testbed: one agent per cell (original: one per region with
+    M radio units), same state, reward, discount, exploration schedule and
+    aggregation period as the other methods, three-state threshold (1/3, 2/3),
+    DQN-sized networks, no batch normalisation. No differential privacy."""
+
+    def __init__(self, cfg: Config, N: int, rng):
+        self.cfg, self.N, self.rng = cfg, N, rng
+        def net(sizes, out_scale=1.0):
+            init = BatchedMLP(1, sizes, rng); init.params[-2] *= out_scale
+            q, t = BatchedMLP(N, sizes, rng), BatchedMLP(N, sizes, rng)
+            for p, p0 in zip(q.params, init.params): p[...] = p0
+            t.copy_from(q)
+            return q, t
+        self.pi, self.pi_t = net([6, *cfg.td3_hidden, 1], 0.1)
+        self.c1, self.c1_t = net([7, *cfg.td3_hidden, 1])
+        self.c2, self.c2_t = net([7, *cfg.td3_hidden, 1])
+        self.o_pi = Adam(self.pi.params, cfg.td3_lr_actor)
+        self.o_c1 = Adam(self.c1.params, cfg.td3_lr_critic)
+        self.o_c2 = Adam(self.c2.params, cfg.td3_lr_critic)
+        cap = min(cfg.buffer, cfg.episodes * cfg.steps_per_day)
+        self.S = np.zeros((N, cap, 6), np.float32); self.S2 = np.zeros_like(self.S)
+        self.A = np.zeros((N, cap), np.float32); self.R = np.zeros((N, cap), np.float32)
+        self.D = np.zeros((N, cap), np.float32)
+        self.cap, self.ptr, self.size, self.updates = cap, 0, 0, 0
+        self.last_u = np.full(N, 0.5, np.float32)
+
+    @staticmethod
+    def _sig(x):
+        return 1.0 / (1.0 + np.exp(-np.clip(x, -30, 30)))
+
+    def to_mode(self, u):
+        if self.cfg.td3_modes == 2:
+            return np.where(u > 0.5, 0, 2)
+        return np.where(u > 2 / 3, 0, np.where(u > 1 / 3, 1, 2))
+
+    def act(self, s, eps):
+        u = self._sig(self.pi.forward(s[:, None, :])[:, 0, 0])
+        if eps > 0:     # same epsilon schedule as the DQN agents + TD3 Gaussian noise
+            u = np.clip(u + self.rng.normal(0, self.cfg.td3_expl_sigma, self.N), 0, 1)
+            rnd = self.rng.random(self.N) < eps
+            u[rnd] = self.rng.random(rnd.sum())
+        self.last_u = u.astype(np.float32)
+        return self.to_mode(u)
+
+    def store(self, s, modes, r, s2, done):
+        """If a guardrail overrode the action, store the centre of the executed bin."""
+        centre = np.array([0.75, 0.5, 0.25] if self.cfg.td3_modes == 2 else [5 / 6, 0.5, 1 / 6], np.float32)
+        u = np.where(self.to_mode(self.last_u) == modes, self.last_u, centre[modes])
+        i = self.ptr
+        self.S[:, i] = s; self.A[:, i] = u; self.R[:, i] = r
+        self.S2[:, i] = s if s2 is None else s2; self.D[:, i] = float(done)
+        self.ptr = (i + 1) % self.cap; self.size = min(self.size + 1, self.cap)
+
+    def train_step(self):
+        cfg = self.cfg
+        B = cfg.td3_batch
+        if self.size < max(cfg.warmup, B):
+            return None
+        idx = self.rng.integers(0, self.size, (self.N, B))
+        ar = np.arange(self.N)[:, None]
+        s, a, r, s2, d = self.S[ar, idx], self.A[ar, idx], self.R[ar, idx], self.S2[ar, idx], self.D[ar, idx]
+        nz = np.clip(self.rng.normal(0, cfg.td3_target_sigma, a.shape), -cfg.td3_noise_clip, cfg.td3_noise_clip)
+        a2 = np.clip(self._sig(self.pi_t.forward(s2)[..., 0]) + nz, 0, 1).astype(np.float32)
+        x2 = np.concatenate([s2, a2[..., None]], 2)
+        y = r + cfg.gamma * (1 - d) * np.minimum(self.c1_t.forward(x2), self.c2_t.forward(x2))[..., 0]
+        x = np.concatenate([s, a[..., None]], 2)
+        loss = 0.0
+        for c, o in ((self.c1, self.o_c1), (self.c2, self.o_c2)):
+            err = c.forward(x, cache=True)[..., 0] - y
+            o.step(c.backward((2 * err / B)[..., None].astype(np.float32)))
+            loss += float((err ** 2).mean()) / 2
+        self.updates += 1
+        if self.updates % cfg.td3_policy_delay == 0:
+            u = self._sig(self.pi.forward(s, cache=True))
+            self.c1.forward(np.concatenate([s, u], 2).astype(np.float32), cache=True)
+            dq = self.c1.input_grad(np.full((self.N, B, 1), -1.0 / B, np.float32))[..., 6:7]
+            self.o_pi.step(self.pi.backward((dq * u * (1 - u)).astype(np.float32)))
+            for t, q in ((self.pi_t, self.pi), (self.c1_t, self.c1), (self.c2_t, self.c2)):
+                for pt, pq in zip(t.params, q.params):
+                    pt += cfg.td3_tau * (pq - pt)
+        return loss
+
+    def fed_average(self):
+        for t, q in ((self.pi_t, self.pi), (self.c1_t, self.c1), (self.c2_t, self.c2)):
+            for p in q.params:
+                p[...] = p.mean(0, keepdims=True)
+            t.copy_from(q)
+
+    @property
+    def n_params(self):
+        return self.pi.n_params + self.c1.n_params + self.c2.n_params
+
+
 # ---------------------------------------------------------------------------
 # Rule-based policies
 # ---------------------------------------------------------------------------
@@ -833,7 +964,7 @@ def fed_round(agent: MultiDQN, global_flat, cfg: Config, z: Optional[float], rng
 # ---------------------------------------------------------------------------
 # Training & evaluation
 # ---------------------------------------------------------------------------
-LEARNED = ("iql", "frl", "frl_sched", "dpfrl", "central_dqn")
+LEARNED = ("iql", "frl", "frl_sched", "dpfrl", "central_dqn", "fed_td3")
 FED = ("frl", "frl_sched", "dpfrl")   # methods that run FedAvg over O1
 # frl_sched: control arm = DP-FRL's exact training schedule (Poisson batch 128,
 # per-sample clipping C, one step per dp_train_every env steps, same warm-up)
@@ -847,7 +978,9 @@ def train(method: str, cfg: Config, seed: int, log=print):
     env = RANEnvironment(cfg, seed)
     env.w = list(cfg.w)
     N = env.N
-    agent = CentralDQN(cfg, N, rng) if method == "central_dqn" else MultiDQN(cfg, N, rng)
+    cls = {"central_dqn": CentralDQN, "fed_td3": FedTD3}.get(method, MultiDQN)
+    agent = cls(cfg, N, rng)
+    has_mia = method not in ("central_dqn", "fed_td3")   # the audit targets the DQN uploads
     z = None          # client-level noise on FedAvg (dp_level == "client")
     z_sgd = None      # DP-SGD noise multiplier (dp_level == "record")
     rounds = cfg.episodes // cfg.agg_every
@@ -864,7 +997,7 @@ def train(method: str, cfg: Config, seed: int, log=print):
     viol_acc, ue_acc = 0, 0
     t0 = time.time()
     for ep in range(cfg.episodes):
-        if ep == cfg.episodes - cfg.agg_every and method != "central_dqn":
+        if ep == cfg.episodes - cfg.agg_every and has_mia:
             # reference model at the start of the last block (= last global model
             # the Non-RT RIC itself broadcast); used by the calibrated attack
             hist["mia_ref"] = ([p.copy() for p in agent.q.params], [p.copy() for p in agent.tgt.params])
@@ -888,7 +1021,7 @@ def train(method: str, cfg: Config, seed: int, log=print):
         viol_acc += vi; ue_acc += nu
         hist["ep_return"].append(ret); hist["ep_power"].append(pw / cfg.steps_per_day)
         hist["ep_viol"].append(vi / nu)
-        if ep == cfg.episodes - 1 and method != "central_dqn":
+        if ep == cfg.episodes - 1 and has_mia:
             # what the Non-RT RIC receives in the last round: each cell's local
             # model BEFORE averaging (used by the membership-inference attack)
             hist["mia_snapshot"] = ([p.copy() for p in agent.q.params],
@@ -897,6 +1030,8 @@ def train(method: str, cfg: Config, seed: int, log=print):
             if method in FED:
                 global_flat, ri = fed_round(agent, global_flat, cfg, z, rng)
                 hist["round_info"].append(ri)
+            elif method == "fed_td3":
+                agent.fed_average()
             if cfg.dual_ascent:
                 v = viol_acc / max(ue_acc, 1)
                 env.w[1] = max(0.0, env.w[1] + cfg.eta_lambda * (v - cfg.qos_target))
@@ -911,14 +1046,15 @@ def train(method: str, cfg: Config, seed: int, log=print):
     return env, agent, hist
 
 
-def evaluate(policy, env: RANEnvironment, cfg: Config, rollouts: int, seed: int):
-    """Greedy evaluation on the held-out test days. Returns per-step arrays."""
+def evaluate(policy, env: RANEnvironment, cfg: Config, rollouts: int, seed: int, split: str = "test"):
+    """Greedy evaluation on the held-out test days. Returns per-step arrays.
+    split="val" is used only for hyper-parameter selection."""
     env.rng = np.random.default_rng(777_000 + seed)
-    days = env.traffic.splits["test"].shape[0]
+    days = env.traffic.splits[split].shape[0]
     P, V, U, Dsum, ratios, modes_hist = [], [], [], [], [], []
     for _ in range(rollouts):
         for d in range(days):
-            s = env.reset("test", d)
+            s = env.reset(split, d)
             done = False
             while not done:
                 a = policy(env, s)
@@ -1013,7 +1149,7 @@ def make_policy(method, agent=None):
 
 
 def o1_bytes_per_day(method, cfg: Config, N: int, n_params: int):
-    if method in FED:
+    if method in FED or method == "fed_td3":
         return 2 * N * n_params * 4 / cfg.agg_every
     if method == "central_dqn":
         return (6 * N * 4 + 744) * cfg.steps_per_day   # state + O1/VES framing
@@ -1024,18 +1160,18 @@ def run_one(method: str, cfg: Config, seed: int, log=print):
     if method in RULES:
         env = RANEnvironment(cfg, seed); env.w = list(cfg.w)
         agent, hist = None, {}
-        n_params = 0
     else:
         env, agent, hist = train(method, cfg, seed, log)
-        n_params = agent.q.n_params // (1 if method == "central_dqn" else 1)
     res = evaluate(make_policy(method, agent), env, cfg, cfg.eval_rollouts, seed)
     if "mia_snapshot" in hist:
         aucs, cal = membership_inference(agent, env, cfg, hist.pop("mia_snapshot"), seed, ref=hist.pop("mia_ref", None))
         res["mia_auc"] = float(aucs.mean()); res["mia_auc_max"] = float(aucs.max())
         if cal is not None:
             res["mia_auc_cal"] = float(cal.mean()); res["mia_auc_cal_max"] = float(cal.max())
+    n_o1 = agent.q.flat(cfg.fed_layers).shape[1] if method in FED else \
+        (agent.n_params if method == "fed_td3" else 0)
     res["o1_mb_per_day"] = o1_bytes_per_day(method, cfg, env.N,
-                                           (agent.q.flat(cfg.fed_layers).shape[1] if method in FED else 0)) / 1e6
+                                           n_o1) / 1e6
     res["hist"] = hist
     return res
 
@@ -1056,7 +1192,7 @@ from scipy import stats
 ALL_METHODS = ["always_active", "heuristic", "time_of_day", "central_dqn", "iql", "frl", "dpfrl"]
 LABEL = dict(always_active="Always-Active", heuristic="Heuristic", time_of_day="Time-of-Day",
              central_dqn="Factored Cent. DQN", iql="IQL", frl="Standard FRL (eps=inf)", dpfrl="DP-FRL",
-             frl_sched="FRL, DP schedule, no noise")
+             frl_sched="FRL, DP schedule, no noise", fed_td3="Fed-TD3 (adapted)")
 
 
 def _job(args):
@@ -1146,14 +1282,14 @@ def summarise(results, methods, out_dir, tag):
         except Exception as e:  # pragma: no cover
             st.append(f"  Tukey failed: {e}")
     if "dpfrl" in per_seed:
-        for other in ("frl", "frl_sched", "iql", "central_dqn", "heuristic"):
+        for other in ("frl", "frl_sched", "fed_td3", "iql", "central_dqn", "heuristic"):
             if other in per_seed and len(per_seed[other]["saving"]) > 1:
                 t, p = welch(per_seed["dpfrl"]["saving"], per_seed[other]["saving"])
                 tt = tost(per_seed["dpfrl"]["saving"], per_seed[other]["saving"], 2.0)
                 st.append(f"DP-FRL vs {other}: Welch t = {t:.2f}, p = {p:.3g}; diff = {tt['diff']:.2f} pp, "
                           f"90% CI [{tt['ci90'][0]:.2f}, {tt['ci90'][1]:.2f}], p_TOST(±2) = {tt['p_tost']:.3g}, "
                           f"p_non-inferiority(-2) = {tt['p_noninf']:.3g}")
-        for other in ("frl", "frl_sched", "iql", "central_dqn", "heuristic"):
+        for other in ("frl", "frl_sched", "fed_td3", "iql", "central_dqn", "heuristic"):
             if other in per_seed and len(per_seed[other]["viol"]) > 1:
                 a, b = per_seed["dpfrl"]["viol"], per_seed[other]["viol"]
                 t, p = welch(a, b)
@@ -1187,6 +1323,7 @@ def summarise(results, methods, out_dir, tag):
 
 def privacy_report(cfg: Config, out_dir):
     R = cfg.episodes // cfg.agg_every
+    passes = math.ceil(cfg.episodes / cfg.train_days)   # max. replays of one training day
     lines = [f"Rounds R = {R}, delta = {cfg.delta}"]
     if cfg.target_eps_o1 and cfg.dp_level == "record":
         z = calibrate_z_sgd(cfg.target_eps_o1, cfg)
@@ -1196,27 +1333,31 @@ def privacy_report(cfg: Config, out_dir):
                      f"eps = {eps:.3f}, alpha* = {a:.0f}")
         lines.append(f"  DP-SGD steps per agent = {steps}, q from {qs.max():.4f} to {qs.min():.4f}, "
                      f"clip = {cfg.dp_clip}, E[batch] = {cfg.dp_batch}, warm-up = {dp_warmup_eff(cfg)} records")
-        lines.append(f"  privacy unit = one transition (s, a, r, s') in a cell's replay buffer "
-                     f"(transition-level DP of each uploaded cell model).")
-        lines.append(f"  a cell's own load sample rho_i(t) enters <= 2 of its transitions -> "
-                     f"({2 * eps:.2f}, {2 * math.exp(eps) * cfg.delta:.1e}) for that model by group privacy.")
-        lines.append(f"  caveat: via UE offloading a sample can also change neighbours' transitions; "
-                     f"this coupling is NOT covered by the bound above.")
+        lines.append("  privacy unit = one stored transition (s, a, r, s') in a cell's replay buffer; "
+                     "adjacency = that transition replaced by an empty record (sensitivity C).")
+        lines.append(f"  a load sample rho_i(t) is the load entry of up to 2 transitions per pass over its day; "
+                     f"{cfg.train_days} training days over {cfg.episodes} episodes -> up to {passes} pass(es), "
+                     f"{2 * passes} transitions.")
+        lines.append("  NO O1 guarantee is claimed per load sample (it also acts through queue state and reward), "
+                     "nor for longer traces.")
+        lines.append("  not covered: coupling to neighbours' transitions via UE offloading, and the cluster-wide "
+                     "violation rate that drives dual ascent (w2).")
         lines.append(f"  FedAvg over O1 = post-processing of DP-trained models (no extra noise).")
     elif cfg.target_eps_o1:
         z = calibrate_z(cfg.target_eps_o1, R, cfg.delta)
         eps, a = gaussian_rdp_eps(z, R, cfg.delta)
         lines.append(f"O1 Gaussian: target eps = {cfg.target_eps_o1} -> z = {z:.3f}, eps = {eps:.3f}, alpha* = {a:.2f}")
         lines.append(f"  per-coordinate noise std = z*2C = {z * 2 * cfg.clip_c:.3f} (clip C = {cfg.clip_c})")
-        lines.append(f"  std of noise on the FedAvg mean per coordinate = {z * 2 * cfg.clip_c / math.sqrt(19):.3f} (N=19)")
+        lines.append(f"  std of noise on the FedAvg mean per coordinate = {z * 2 * cfg.clip_c / math.sqrt(cfg.n_cells):.3f} (N={cfg.n_cells})")
     per_day = 1 + (cfg.steps_per_day - 1) // cfg.nbr_period_steps   # reset + in-day reports
     k = cfg.episodes * per_day
     rr = rr_composition(cfg.eps_xn_step, k, cfg.delta)
     lines.append(f"Xn RR: eps_step = {cfg.eps_xn_step}, p_truth = {rr['p_truth']:.4f}, "
                  f"reports per cell = {per_day}/day, {k} over training, source = {cfg.nbr_flag_src}")
     if cfg.nbr_flag_src == "demand":
-        lines.append(f"  per 15-min load sample: enters at most one report -> eps_Xn = {cfg.eps_xn_step} (pure DP, "
-                     f"parallel composition across samples)")
+        lines.append(f"  per report: eps_Xn = {cfg.eps_xn_step} (pure local DP)")
+        lines.append(f"  per 15-min load sample: at most {passes} report(s) over training -> "
+                     f"eps_Xn <= {passes * cfg.eps_xn_step:.2f} (basic composition)")
     lines.append(f"  whole-trajectory (all {k} reports of one cell): basic = {rr['basic']:.2f}, "
                  f"advanced = {rr['advanced']:.2f}, RDP = {rr['rdp']:.2f} (delta = {cfg.delta})")
     txt = "\n".join(lines)
@@ -1318,6 +1459,11 @@ def main():
     ap.add_argument("--nbr", default="rr", choices=["rr", "exact", "none"])
     ap.add_argument("--no-guardrails", action="store_true")
     ap.add_argument("--no-dual", action="store_true")
+    ap.add_argument("--td3-modes", type=int, default=3, choices=[2, 3],
+                    help="fed_td3: 3 = three-state, 2 = active / deep sleep as in the original")
+    ap.add_argument("--td3-lr-actor", type=float, default=Config.td3_lr_actor)
+    ap.add_argument("--train-days", type=int, default=Config.train_days,
+                    help="distinct training days; set >= episodes so no day is replayed")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", default="results")
     a = ap.parse_args()
@@ -1329,7 +1475,8 @@ def main():
     base = Config(episodes=a.episodes, eval_rollouts=a.rollouts, target_eps_o1=a.eps,
                   reward_mode=a.reward, fed_layers=a.fed_layers, nbr_mode=a.nbr,
                   guardrails=not a.no_guardrails, dual_ascent=not a.no_dual,
-                  eps_decay_episodes=max(1, int(0.4 * a.episodes)), dp_level=a.dp_level)
+                  eps_decay_episodes=max(1, int(0.4 * a.episodes)), dp_level=a.dp_level,
+                  td3_modes=a.td3_modes, td3_lr_actor=a.td3_lr_actor, train_days=a.train_days)
     privacy_report(base, a.out)
 
     jobs = []
