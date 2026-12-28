@@ -5,7 +5,7 @@ Simulation code for the paper:
 **Energy-Efficient Base-Station Sleep Control in 5G O-RAN Networks Using Differentially Private Federated Reinforcement Learning**
 Yasser Nozad MohammedTawfiq and Hiwa Taha Sediq (Erbil Polytechnic University) and Hanah H. Hasan (Paytaxt Technical Institute), Erbil, Kurdistan Region, Iraq.
 
-The whole study is in one file, `dpfrl_full.py`. It contains the multi-cell O-RAN simulator (three-state gNB sleep control, interference, user re-association and xApp guardrails), the DQN agents, federated averaging over O1, record-level DP-SGD with Rényi accounting, randomized response for the Xn congestion flags, all baselines (including a federated TD3 baseline adapted from Liang et al., IEEE TGCN 2026), the membership-inference audit, the statistical tests and the figures.
+The study is in one file, `dpfrl_full.py`; a second script, `milan_prepare.py`, prepares the measured Milan traffic. It contains the multi-cell O-RAN simulator (three-state gNB sleep control, interference, user re-association and xApp guardrails), the DQN agents, federated averaging over O1, record-level DP-SGD with Rényi accounting, randomized response for the Xn congestion flags, all baselines (including a federated TD3 baseline adapted from Liang et al., IEEE TGCN 2026), the membership-inference audit, the statistical tests and the figures.
 
 ## Requirements
 
@@ -40,13 +40,16 @@ Each command writes `summary.md`, `summary.csv`, `results.json` (per-seed result
 | Ablation: federate only the output layer | `python dpfrl_full.py --methods dpfrl --seeds 10 --fed-layers last --out results_abl_fedlast` |
 | Fed-TD3 baseline, 100 episodes, 20 seeds (Section 6.7, Table 7) | `python dpfrl_full.py --methods fed_td3 --seeds 20 --out results_td3` |
 | Fed-TD3 baseline, 300 episodes, 10 seeds (Section 6.7, Table 7) | `python dpfrl_full.py --methods fed_td3 --seeds 10 --episodes 300 --out results_td3_long` |
+| Milan traffic, busy-hour load 0.70, all schemes (Section 6.8, Table 8) | `python dpfrl_full.py --traffic milan_traffic.npz --methods heuristic time_of_day central_dqn iql frl frl_sched dpfrl fed_td3 --seeds 20 --out results_milan` |
+| Milan traffic, busy-hour load 0.50 (Section 6.8, Table 8) | `python dpfrl_full.py --traffic milan_traffic_p50.npz --methods frl frl_sched dpfrl --seeds 20 --out results_milan_p50` |
+| Milan traffic, larger privacy budgets (Section 6.8) | `python dpfrl_full.py --traffic milan_traffic.npz --methods dpfrl --eps-sweep 5 8 20 --seeds 20 --out results_milan_eps` |
 
 Defaults: 100 training episodes, 50 evaluation rollouts over the 8 held-out test days, ε = 2 and δ = 10⁻⁵ for DP-FRL (record-level DP-SGD), ε_Xn = 0.12 per report for the Xn flags. Seeds are numbered from 0, so runs with the same number of seeds use the same seeds and can be compared seed by seed.
 
 ## Scope of the privacy guarantee
 
 - **O1 (uploaded models):** (ε = 2, δ = 10⁻⁵) for one stored transition (s, a, r, s′) in a cell's replay buffer. Neighbouring buffers differ in one transition that is replaced by an empty record. No O1 guarantee is claimed for a load sample or for longer traces.
-- **Xn (congestion flags):** ε_Xn = 0.12 per report. The 45 training days are cycled over 100 episodes, so a load sample can enter up to three reports, which gives at most ε = 0.36 per load sample over training.
+- **Xn (congestion flags):** ε_Xn = 0.12 per report. The training days (45 synthetic, 37 for Milan) are cycled over 100 episodes, so a load sample can enter up to three reports, which gives at most ε = 0.36 per load sample over training.
 - **Not covered:** the coupling between neighbouring cells through user offloading, and the cluster-wide violation rate that drives dual ascent.
 
 Each run writes these figures for its own settings to `privacy.txt`.
@@ -69,12 +72,26 @@ Each run writes these figures for its own settings to `privacy.txt`.
 | `--fed-layers` | `all` (default) or `last` |
 | `--td3-modes` | Fed-TD3 only: `3` (active / light / deep, default) or `2` (active / deep) |
 | `--td3-lr-actor` | Fed-TD3 only: actor learning rate (default 0.001) |
+| `--traffic` | traffic file from `milan_prepare.py` (default: synthetic traffic) |
 | `--jobs` | number of parallel worker processes |
 | `--out` | output folder |
 
 ## Traffic data
 
-The traffic is synthetic (commercial and residential diurnal profiles with non-IID scaling, day-to-day variation and AR(1) noise). A real dataset with shape (days, 96, N) and values in [0, 1] can be plugged in through `Traffic.from_array`.
+**Synthetic (default).** Commercial and residential diurnal profiles with non-IID scaling, day-to-day variation and AR(1) noise.
+
+**Measured traffic from Milan (Section 6.8).** `milan_prepare.py` downloads the daily files, keeps the Internet activity and builds 20 non-overlapping clusters of 19 cells from 52 days (1 November to 22 December 2013; 37 training, 7 validation and 8 test days):
+
+```
+python milan_prepare.py
+python milan_prepare.py --peak 0.5 --out milan_traffic_p50.npz
+```
+
+The first command downloads about 8 GB and can be stopped and restarted; each raw file is deleted after processing. The second reuses the prepared days. Seed *s* of an experiment uses cluster *s*, so `--seeds` can be at most 20.
+
+The data give relative activity, not PRB load. Each cell is scaled so that the 99th percentile of its training load equals the busy-hour load set with `--peak` (default 0.70).
+
+Source: Telecom Italia, "Telecommunications - SMS, Call, Internet - MI", Harvard Dataverse, 2015, [doi:10.7910/DVN/EGZHFV](https://doi.org/10.7910/DVN/EGZHFV), Open Database License (ODbL); described in Barlacchi et al., *Scientific Data* 2, 150055 (2015), [doi:10.1038/sdata.2015.55](https://doi.org/10.1038/sdata.2015.55). The script reads a public copy of the daily files on Hugging Face in which the country-code records are already summed. An original file can be compared with this copy using `--check-official FILE`. The traffic data are not part of this repository.
 
 ## Citation
 

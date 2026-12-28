@@ -10,6 +10,8 @@ Run:
   python dpfrl_full.py --methods fed_td3 --seeds 20   (Fed-TD3 baseline, adapted from
                                                        Liang et al. 2026)
   python dpfrl_full.py --methods fed_td3 --seeds 10 --episodes 300     (longer training)
+  python dpfrl_full.py --traffic milan_traffic.npz --seeds 20   (real traffic; the file is
+                                                       built by milan_prepare.py)
 DP-FRL default: record-level DP-SGD inside each cell (privacy unit = one
 stored 15-min transition); FedAvg over O1 is post-processing of the DP models.
 Privacy scope: the O1 guarantee covers ONE stored transition, not a load sample.
@@ -156,6 +158,7 @@ class Config:
     noniid_sigma: float = 0.15
     day_sigma: float = 0.12
     step_sigma: float = 0.08
+    traffic_file: str = ""          # .npz from milan_prepare.py ("" = synthetic traffic)
     # evaluation
     eval_rollouts: int = 50
 
@@ -211,12 +214,23 @@ def base_profiles(steps=96):
 class Traffic:
     """Per-cell daily demand matrices rho_dem[day, step, cell] for each split.
 
-    Synthetic by default. To use the Telecom Italia Milan data, build an array
-    of shape (days, 96, N) with values in [0, 1] and pass it to `from_array`.
+    Synthetic by default. With cfg.traffic_file (built by milan_prepare.py from
+    the Telecom Italia Milan data) seed s uses cluster s of that file, with the
+    days split in time order into training, validation and test days.
     """
 
     def __init__(self, cfg: Config, n_cells: int, ring: np.ndarray, seed: int):
         self.cfg = cfg
+        if cfg.traffic_file:
+            with np.load(cfg.traffic_file) as z:
+                load, com_c, split = z["load"], z["is_com"], [int(v) for v in z["split"]]
+            if seed >= len(load) or load.shape[3] != n_cells or split != [cfg.train_days, cfg.val_days, cfg.test_days]:
+                raise ValueError(f"{cfg.traffic_file}: {len(load)} clusters of {load.shape[3]} cells, split {split}; "
+                                 f"requested seed {seed}, {n_cells} cells")
+            x, (a, b, _) = load[seed].astype(float), split
+            self.is_com = com_c[seed].copy()
+            self.splits = {"train": x[:a], "val": x[a:a + b], "test": x[a + b:]}
+            return
         rng = np.random.default_rng(10_000 + seed)
         com, res = base_profiles(cfg.steps_per_day)
         # commercial core = innermost cells
@@ -1464,6 +1478,7 @@ def main():
     ap.add_argument("--td3-lr-actor", type=float, default=Config.td3_lr_actor)
     ap.add_argument("--train-days", type=int, default=Config.train_days,
                     help="distinct training days; set >= episodes so no day is replayed")
+    ap.add_argument("--traffic", default="", help="real traffic file from milan_prepare.py")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", default="results")
     a = ap.parse_args()
@@ -1477,6 +1492,13 @@ def main():
                   guardrails=not a.no_guardrails, dual_ascent=not a.no_dual,
                   eps_decay_episodes=max(1, int(0.4 * a.episodes)), dp_level=a.dp_level,
                   td3_modes=a.td3_modes, td3_lr_actor=a.td3_lr_actor, train_days=a.train_days)
+    if a.traffic:
+        with np.load(a.traffic) as z:
+            tr, va, te = (int(v) for v in z["split"]); k = len(z["load"])
+        if a.seeds > k:
+            ap.error(f"--traffic holds {k} clusters, so --seeds can be at most {k}")
+        base = replace(base, traffic_file=a.traffic, train_days=tr, val_days=va, test_days=te)
+        print(f"Real traffic: {a.traffic}, {tr} training / {va} validation / {te} test days, one cluster per seed")
     privacy_report(base, a.out)
 
     jobs = []
